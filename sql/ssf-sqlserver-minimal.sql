@@ -1025,3 +1025,26 @@ BEGIN
     SELECT @v_deleted_count AS deleted_events;
 END;
 GO
+-- ==========================================
+-- WORKER CLAIM MANAGEMENT
+-- ==========================================
+CREATE OR ALTER PROCEDURE ssf.release_worker_claims
+    @p_tenant_id NVARCHAR(128),
+    @p_queue_name NVARCHAR(57),
+    @p_worker_id NVARCHAR(MAX)
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    UPDATE r
+    SET state = 'pending',
+        claimed_by = NULL,
+        claim_expires_at = NULL,
+        available_at = ssf.current_time_fn()
+    FROM ssf.runs r
+    WHERE r.tenant_id = @p_tenant_id
+      AND r.queue_name = @p_queue_name
+      AND r.claimed_by = @p_worker_id
+      AND r.state = 'running';
+END;
+GO

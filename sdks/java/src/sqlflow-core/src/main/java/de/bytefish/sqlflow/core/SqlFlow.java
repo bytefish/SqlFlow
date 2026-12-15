@@ -97,6 +97,14 @@ public class SqlFlow implements ISqlFlow {
     }
 
     @Override
+    public void releaseWorkerClaims(String tenantId, String queue, String workerId) {
+        if (queue == null || queue.isEmpty()) {
+            throw new IllegalArgumentException("Queue must be specified for releasing claims");
+        }
+        db.releaseWorkerClaims(tenantId, queue, workerId);
+    }
+
+    @Override
     public void workBatch(String tenantId, String queue, String workerId, int claimTimeout, int batchSize) {
         List<ClaimedTask> tasks = claimTasks(tenantId, queue, workerId, claimTimeout, batchSize);
         for (ClaimedTask task : tasks) {

@@ -1,5 +1,7 @@
 ﻿// Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
+using System.Collections.Concurrent;
+
 using SqlFlowSdk;
 using SqlFlowSdk.Workers;
 
@@ -16,7 +18,7 @@ public class SqlFlowRegistry
     /// <remarks>Each entry in the dictionary maps a route name to a tuple containing the job type and the
     /// name of the queue to which jobs of that type are assigned. The collection is read-only; to modify the routes,
     /// use the appropriate methods provided by the containing class, if available.</remarks>
-    public Dictionary<string, (Type JobType, string Queue)> Routes { get; } = new();
+    public ConcurrentDictionary<string, (Type JobType, string Queue)> Routes { get; } = new(StringComparer.Ordinal);
 
     /// <summary>
     /// Gets the collection of job registrations grouped by a combination of TenantId and QueueName.
@@ -26,10 +28,10 @@ public class SqlFlowRegistry
     /// registration delegates for that scope. The delegates define the logic to execute a job, accepting an
     /// implementation of ISqlFlow, an IServiceProvider for dependency resolution, and returning a Task representing the
     /// asynchronous operation.</remarks>
-    public Dictionary<string, List<Func<ISqlFlow, IServiceProvider, Task>>> JobRegistrationsByQueue { get; } = new();
+    public ConcurrentDictionary<string, ConcurrentBag<Func<ISqlFlow, IServiceProvider, Task>>> JobRegistrationsByQueue { get; } = new(StringComparer.Ordinal);
 
     /// <summary>
     /// Gets the collection of worker configurations used by the system.
     /// </summary>
-    public List<WorkerConfiguration> WorkerConfigs { get; } = new();
+    public ConcurrentBag<WorkerConfiguration> WorkerConfigs { get; } = new();
 }

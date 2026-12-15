@@ -128,6 +128,17 @@ public interface ISqlFlow
     /// <param name="cancellationToken">A cancellation token to cancel the operation.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
     Task<DateTimeOffset?> GetNextAvailableAtAsync(string tenantId, string queue, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Releases all task claims held by the given worker so the runs become available for other workers immediately,
+    /// instead of waiting for the claim lease to expire. Called on graceful worker shutdown.
+    /// </summary>
+    /// <param name="tenantId">The Tenant ID.</param>
+    /// <param name="queue">The message queue whose claims should be released.</param>
+    /// <param name="workerId">The ID of the worker whose claims should be released.</param>
+    /// <param name="cancellationToken">A cancellation token to cancel the operation.</param>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    Task ReleaseWorkerClaimsAsync(string tenantId, string queue, string workerId, CancellationToken cancellationToken);
 }
 
 /// <summary>

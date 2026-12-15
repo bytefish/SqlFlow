@@ -108,6 +108,7 @@ public class SqlFlow : ISqlFlow, IDisposable, IAsyncDisposable
         normOptions["max_attempts"] = options.MaxAttempts;
         if (options.RetryStrategy != null) normOptions["retry_strategy"] = options.RetryStrategy;
         if (cancellation != null) normOptions["cancellation"] = cancellation;
+        if (!string.IsNullOrWhiteSpace(options.IdempotencyKey)) normOptions["idempotency_key"] = options.IdempotencyKey;
 
         await using DbConnection conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
 
@@ -163,6 +164,18 @@ public class SqlFlow : ISqlFlow, IDisposable, IAsyncDisposable
         await using DbConnection conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
 
         return await _db.ClaimTasksAsync(conn, tenantId, queue, workerId, claimTimeout, batchSize, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task ReleaseWorkerClaimsAsync(string tenantId, string queue, string workerId, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrEmpty(tenantId)) throw new ArgumentException("TenantId must be specified");
+        if (string.IsNullOrEmpty(queue)) throw new ArgumentException("Queue must be specified for releasing claims");
+        if (string.IsNullOrEmpty(workerId)) throw new ArgumentException("WorkerId must be specified for releasing claims");
+
+        await using DbConnection conn = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+
+        await _db.ReleaseWorkerClaimsAsync(conn, tenantId, queue, workerId, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

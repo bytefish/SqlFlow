@@ -3,10 +3,12 @@ package sqlflow
 import (
 	"context"
 	"encoding/json"
+	"sync"
 )
 
 type Client struct {
 	db       Driver
+	mu       sync.RWMutex
 	registry map[string]Handler
 }
 
@@ -66,6 +68,8 @@ func (c *Client) CancelTask(ctx context.Context, options CancelTaskOptions, task
 }
 
 func (c *Client) RegisterTask(taskName string, handler Handler) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.registry[taskName] = handler
 }
 
@@ -79,7 +83,16 @@ func (c *Client) CreateWorker(
 		return nil, err
 	}
 
-	return NewWorker(opts, c.db, c.registry, signals), nil
+	// Snapshot the registry so the worker never reads the shared map
+	// concurrently with RegisterTask/RegisterWorkflow writes.
+	c.mu.RLock()
+	registry := make(map[string]Handler, len(c.registry))
+	for name, handler := range c.registry {
+		registry[name] = handler
+	}
+	c.mu.RUnlock()
+
+	return NewWorker(opts, c.db, registry, signals), nil
 }
 
 func RegisterWorkflow[T any](c *Client, taskName string, workflow func(ctx *TaskContext, params T) error) {
@@ -93,5 +106,7 @@ func RegisterWorkflow[T any](c *Client, taskName string, workflow func(ctx *Task
 		return workflow(ctx, params)
 	}
 
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.registry[taskName] = handler
 }

@@ -1345,3 +1345,25 @@ BEGIN
     RETURN v_next_available;
 END;
 $$;
+-- ==========================================
+-- WORKER CLAIM MANAGEMENT
+-- ==========================================
+CREATE OR REPLACE PROCEDURE ssf.release_worker_claims(
+    p_tenant_id TEXT,
+    p_queue_name TEXT,
+    p_worker_id TEXT
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    UPDATE ssf.runs
+    SET state = 'pending',
+        claimed_by = NULL,
+        claim_expires_at = NULL,
+        available_at = now()
+    WHERE tenant_id = p_tenant_id
+      AND queue_name = p_queue_name
+      AND claimed_by = p_worker_id
+      AND state = 'running';
+END;
+$$;

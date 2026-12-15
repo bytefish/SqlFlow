@@ -30,6 +30,13 @@ public interface ISqlFlow {
 
     List<ClaimedTask> claimTasks(String tenantId, String queue, String workerId, int claimTimeout, int batchSize);
 
+    /**
+     * Releases all task claims held by the given worker so the runs become available for other
+     * workers immediately, instead of waiting for the claim lease to expire. Called on graceful
+     * worker shutdown.
+     */
+    void releaseWorkerClaims(String tenantId, String queue, String workerId);
+
     void workBatch(String tenantId, String queue, String workerId, int claimTimeout, int batchSize);
 
     void executeTask(ClaimedTask task, String tenantId, String queue, int claimTimeout, boolean fatalOnLeaseTimeout);

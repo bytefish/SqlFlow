@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -96,7 +97,13 @@ func (p *PostgresDriver) ClaimTask(ctx context.Context, tenantID string, queueNa
 }
 
 func (p *PostgresDriver) CompleteRun(ctx context.Context, tenantID string, queueName string, runID string, state string) error {
-	_, err := p.pool.Exec(ctx, "CALL ssf.complete_run($1, $2, $3, $4)", tenantID, queueName, runID, state)
+	// The procedure parameter is JSONB: the state must be a valid JSON value,
+	// so quote the raw string instead of sending it unquoted.
+	stateJSON, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	_, err = p.pool.Exec(ctx, "CALL ssf.complete_run($1, $2, $3, $4)", tenantID, queueName, runID, string(stateJSON))
 	return err
 }
 
@@ -163,6 +170,11 @@ func (p *PostgresDriver) EmitEvent(ctx context.Context, tenantID string, queueNa
 
 func (p *PostgresDriver) CancelTask(ctx context.Context, tenantID string, queueName string, taskID string) error {
 	_, err := p.pool.Exec(ctx, "CALL ssf.cancel_task($1, $2, $3)", tenantID, queueName, taskID)
+	return err
+}
+
+func (p *PostgresDriver) ReleaseWorkerClaims(ctx context.Context, tenantID string, queueName string, workerID string) error {
+	_, err := p.pool.Exec(ctx, "CALL ssf.release_worker_claims($1, $2, $3)", tenantID, queueName, workerID)
 	return err
 }
 

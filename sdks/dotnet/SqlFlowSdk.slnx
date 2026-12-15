@@ -26,5 +26,6 @@
   <Folder Name="/tests/">
     <Project Path="tests/SqlFlowSdk.Postgres.Tests/SqlFlowSdk.Postgres.Tests.csproj" />
     <Project Path="tests/SqlFlowSdk.SqlServer.Tests/SqlFlowSdk.SqlServer.Tests.csproj" />
+    <Project Path="tests/SqlFlowSdk.Tests/SqlFlowSdk.Tests.csproj" />
   </Folder>
 </Solution>

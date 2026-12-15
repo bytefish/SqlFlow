@@ -38,7 +38,10 @@ func Step[T any](ctx *TaskContext, stepName string, action func() (T, error)) (T
 		return zero, err
 	}
 
-	stateBytes, _ := json.Marshal(result)
+	stateBytes, err := json.Marshal(result)
+	if err != nil {
+		return zero, err
+	}
 
 	err = ctx.DB.SetTaskCheckpointState(ctx.Ctx, ctx.TenantID, ctx.QueueName, ctx.TaskID, stepName, string(stateBytes), ctx.RunID, 0)
 

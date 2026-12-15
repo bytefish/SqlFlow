@@ -101,7 +101,17 @@ class NatsDatabaseDriverDecorator(DatabaseDriver):
         return await self._inner.create_queue(p_tenant_id, p_queue_name, p_storage_mode)
 
     async def spawn_task(self, p_tenant_id: str, p_queue_name: str, p_task_name: str, p_params: Any, p_options: Any) -> SpawnResult:
-        return await self._inner.spawn_task(p_tenant_id, p_queue_name, p_task_name, p_params, p_options)
+        result = await self._inner.spawn_task(p_tenant_id, p_queue_name, p_task_name, p_params, p_options)
+
+        # Wake NATS-signaled workers on new work, mirroring the other SDKs.
+        if result.created:
+            try:
+                subject = f"ssf.tenants.{p_tenant_id}.queues.{p_queue_name}"
+                await self._js.publish(subject, b"ping")
+            except Exception as e:
+                logger.warning(f"Failed to publish NATS wake-up signal for queue '{p_queue_name}' of tenant '{p_tenant_id}': {e}")
+
+        return result
 
     async def claim_task(self, p_tenant_id: str, p_queue_name: str, p_worker_id: str, p_claim_timeout: int, p_qty: int) -> List[Dict[str, Any]]:
         return await self._inner.claim_task(p_tenant_id, p_queue_name, p_worker_id, p_claim_timeout, p_qty)
@@ -126,6 +136,9 @@ class NatsDatabaseDriverDecorator(DatabaseDriver):
 
     async def cancel_task(self, p_tenant_id: str, p_queue_name: str, p_task_id: UUID) -> None:
         return await self._inner.cancel_task(p_tenant_id, p_queue_name, p_task_id)
+
+    async def release_worker_claims(self, p_tenant_id: str, p_queue_name: str, p_worker_id: str) -> None:
+        return await self._inner.release_worker_claims(p_tenant_id, p_queue_name, p_worker_id)
 
     async def get_next_available_at(self, p_tenant_id: str, p_queue_name: str) -> Optional[datetime]:
         return await self._inner.get_next_available_at(p_tenant_id, p_queue_name)

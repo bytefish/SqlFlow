@@ -1,4 +1,6 @@
-﻿using Microsoft.Extensions.Configuration;
+﻿using System.Collections.Concurrent;
+
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using SqlFlowSdk.Configuration;
 using SqlFlowSdk.Core;
@@ -20,10 +22,9 @@ public class SqlFlowWorkerBuilder
         _workerConfig = workerConfig;
         _registryKey = $"{_workerConfig.TenantId}:{_workerConfig.QueueName}";
 
-        if (!_registry.JobRegistrationsByQueue.ContainsKey(_registryKey))
-        {
-            _registry.JobRegistrationsByQueue[_registryKey] = new();
-        }
+        _registry.JobRegistrationsByQueue.GetOrAdd(
+            _registryKey,
+            _ => new ConcurrentBag<Func<ISqlFlow, IServiceProvider, Task>>());
     }
 
     public SqlFlowWorkerBuilder WithMaxTasksPerSecond(int tasksPerSecond, int? burstSize = null)
@@ -60,12 +61,10 @@ public class SqlFlowWorkerBuilder
 
         _services.AddTransient<TJob>();
 
-        if (_registry.Routes.ContainsKey(options.Name))
+        if (!_registry.Routes.TryAdd(options.Name, (typeof(TJob), _workerConfig.QueueName)))
         {
             throw new InvalidOperationException($"Job name '{options.Name}' has already been used.");
         }
-
-        _registry.Routes[options.Name] = (typeof(TJob), _workerConfig.QueueName);
 
         _registry.JobRegistrationsByQueue[_registryKey].Add((client, provider) =>
         {

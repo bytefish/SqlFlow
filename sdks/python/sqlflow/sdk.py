@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import json
 import logging
 import time
@@ -13,6 +14,10 @@ from pydantic import BaseModel
 logger = logging.getLogger("sqlflow")
 
 class SuspendTaskException(Exception):
+    pass
+
+class CancelledTaskException(Exception):
+    """Raised when the database reports that the task has been cancelled (SQLSTATE 50011)."""
     pass
 
 class SpawnOptions(BaseModel):
@@ -100,7 +105,11 @@ class DatabaseDriver(ABC):
     @abstractmethod
     async def cancel_task(self, p_tenant_id: str, p_queue_name: str, p_task_id: UUID) -> None:
         pass
-        
+
+    @abstractmethod
+    async def release_worker_claims(self, p_tenant_id: str, p_queue_name: str, p_worker_id: str) -> None:
+        pass
+
     @abstractmethod
     async def get_next_available_at(self, p_tenant_id: str, p_queue_name: str) -> Optional[datetime]:
         pass
@@ -196,6 +205,8 @@ class Worker:
         self._worker_task: Optional[asyncio.Task] = None
         self._signals = signals
         self._semaphore = asyncio.Semaphore(options.concurrency)
+        self._in_flight = 0
+        self._tasks: set[asyncio.Task] = set()
         self._rate_limiter = None
 
         if options.max_tasks_per_second and options.max_tasks_per_second > 0:
@@ -218,7 +229,32 @@ class Worker:
                 await self._worker_task
             except asyncio.CancelledError:
                 pass
+
+        # Gracefully drain in-flight task handlers so their terminal state
+        # (complete/fail/suspend) is persisted before shutdown.
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+
+        # Best-effort release of remaining claims so runs become available again
+        # immediately instead of waiting for the claim lease to expire.
+        try:
+            await self._db.release_worker_claims(
+                p_tenant_id=self._options.tenant_id,
+                p_queue_name=self._options.queue_name,
+                p_worker_id=self._options.worker_id
+            )
+        except Exception as ex:
+            logger.warning("Failed to release worker claims: %s", ex)
+
         logger.info(f"Worker {self._options.worker_id} stopped.")
+
+    def _on_task_done(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error("Unhandled exception in task processing: %s", exc, exc_info=exc)
 
     async def _poll_loop(self) -> None:
         reconciliation_timeout = 60.0
@@ -254,7 +290,7 @@ class Worker:
 
                     queue_may_contain_work = True
 
-                available_capacity = self._semaphore._value
+                available_capacity = self._options.concurrency - self._in_flight
                 if available_capacity <= 0:
                     await asyncio.sleep(0.05)
                     continue
@@ -277,7 +313,9 @@ class Worker:
                     continue
 
                 for task_row in claimed_tasks:
-                    asyncio.create_task(self._process_task_with_semaphore(task_row))
+                    task = asyncio.create_task(self._process_task_with_semaphore(task_row))
+                    self._tasks.add(task)
+                    task.add_done_callback(self._on_task_done)
 
                 queue_may_contain_work = (len(claimed_tasks) == batch_size)
 
@@ -290,7 +328,11 @@ class Worker:
 
     async def _process_task_with_semaphore(self, task_row: Dict[str, Any]) -> None:
         async with self._semaphore:
-            await self._process_task(task_row)
+            self._in_flight += 1
+            try:
+                await self._process_task(task_row)
+            finally:
+                self._in_flight -= 1
 
     async def _process_task(self, task_row: Dict[str, Any]) -> None:
         task_id = task_row["task_id"]
@@ -324,7 +366,10 @@ class Worker:
             if asyncio.iscoroutinefunction(handler):
                 await handler(context, params)
             else:
-                handler(context, params)
+                # Run synchronous handlers in an executor so they cannot
+                # block the worker's event loop.
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(None, functools.partial(handler, context, params))
 
             await self._db.complete_run(
                 p_tenant_id=self._options.tenant_id,
@@ -336,6 +381,9 @@ class Worker:
 
         except SuspendTaskException as e:
             logger.info(f"Task {task_id} suspended: {e}")
+        except CancelledTaskException as e:
+            # The task was cancelled via ssf.cancel_task; do not mark it as failed.
+            logger.info(f"Task {task_id} cancelled: {e}")
         except Exception as e:
             error_details = {"error": str(e), "traceback": traceback.format_exc()}
             logger.error(f"Task {task_id} failed: {e}")
@@ -363,6 +411,11 @@ class SqlFlow:
         )
 
     async def spawn(self, options: SpawnOptions, task_name: str, params: Any) -> SpawnResult:
+        # Fall back to the max_attempts declared at register_task time when the
+        # spawn call does not specify one (enforced server-side in ssf.fail_run).
+        if options.max_attempts is None and task_name in self._registry:
+            options.max_attempts = self._registry[task_name][1]
+
         return await self._db.spawn_task(
             p_tenant_id=options.tenant_id,
             p_queue_name=options.queue_name,

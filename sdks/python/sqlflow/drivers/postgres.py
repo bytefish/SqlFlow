@@ -10,7 +10,12 @@ try:
 except ImportError:
     raise ImportError("The 'asyncpg' package is required for PostgreSQL support. Install with: pip install sqlflow-sdk[postgres]")
 
-from sqlflow.sdk import DatabaseDriver, SpawnResult, QueueSignalListener
+from sqlflow.sdk import DatabaseDriver, SpawnResult, QueueSignalListener, CancelledTaskException
+
+
+def _reraise_if_cancelled(exc: Exception) -> None:
+    if getattr(exc, "sqlstate", None) == "50011":
+        raise CancelledTaskException("Task has been cancelled") from exc
 
 logger = logging.getLogger("sqlflow.postgres")
 
@@ -139,10 +144,14 @@ class PostgresDriver(DatabaseDriver):
 
     async def set_task_checkpoint_state(self, p_tenant_id: str, p_queue_name: str, p_task_id: UUID, p_step_name: str, p_state: Any, p_owner_run: UUID, p_extend_claim_by: int) -> None:
         pool = self._ensure_pool()
-        await pool.execute(
-            "CALL ssf.set_task_checkpoint_state($1, $2, $3, $4, $5, $6, $7)",
-            p_tenant_id, p_queue_name, p_task_id, p_step_name, p_state, p_owner_run, p_extend_claim_by
-        )
+        try:
+            await pool.execute(
+                "CALL ssf.set_task_checkpoint_state($1, $2, $3, $4, $5, $6, $7)",
+                p_tenant_id, p_queue_name, p_task_id, p_step_name, p_state, p_owner_run, p_extend_claim_by
+            )
+        except Exception as exc:
+            _reraise_if_cancelled(exc)
+            raise
 
     async def get_task_checkpoint_state(self, p_tenant_id: str, p_queue_name: str, p_task_id: UUID, p_step_name: str, p_include_pending: int) -> Optional[Dict[str, Any]]:
         pool = self._ensure_pool()
@@ -154,10 +163,14 @@ class PostgresDriver(DatabaseDriver):
 
     async def await_event(self, p_tenant_id: str, p_queue_name: str, p_task_id: UUID, p_run_id: UUID, p_step_name: str, p_event_name: str, p_timeout: Optional[int]) -> Dict[str, Any]:
         pool = self._ensure_pool()
-        row = await pool.fetchrow(
-            "SELECT * FROM ssf.await_event($1, $2, $3, $4, $5, $6, $7)",
-            p_tenant_id, p_queue_name, p_task_id, p_run_id, p_step_name, p_event_name, p_timeout
-        )
+        try:
+            row = await pool.fetchrow(
+                "SELECT * FROM ssf.await_event($1, $2, $3, $4, $5, $6, $7)",
+                p_tenant_id, p_queue_name, p_task_id, p_run_id, p_step_name, p_event_name, p_timeout
+            )
+        except Exception as exc:
+            _reraise_if_cancelled(exc)
+            raise
         if not row:
             raise RuntimeError("Database error: await_event returned no state.")
         return dict(row)
@@ -175,7 +188,14 @@ class PostgresDriver(DatabaseDriver):
             "CALL ssf.cancel_task($1, $2, $3)",
             p_tenant_id, p_queue_name, p_task_id
         )
-            
+
+    async def release_worker_claims(self, p_tenant_id: str, p_queue_name: str, p_worker_id: str) -> None:
+        pool = self._ensure_pool()
+        await pool.execute(
+            "CALL ssf.release_worker_claims($1, $2, $3)",
+            p_tenant_id, p_queue_name, p_worker_id
+        )
+
     async def get_next_available_at(self, p_tenant_id: str, p_queue_name: str) -> Optional[datetime]:
         pool = self._ensure_pool()
         row = await pool.fetchrow(

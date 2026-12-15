@@ -63,6 +63,28 @@ public sealed class SqlFlowDispatcher : ISqlFlowDispatcher
         finally
         {
             _activeQueues.TryRemove(activeKey, out _);
+
+            // Best-effort release of remaining claims so runs become available
+            // again immediately instead of waiting for the claim lease to expire.
+            // Use CancellationToken.None: the worker's token is already cancelled.
+            try
+            {
+                await _client.ReleaseWorkerClaimsAsync(
+                        options.TenantId,
+                        options.Queue,
+                        options.WorkerId,
+                        CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Failed to release worker claims for tenant {TenantId}, queue {Queue}, worker {WorkerId}.",
+                    options.TenantId,
+                    options.Queue,
+                    options.WorkerId);
+            }
         }
     }
 
@@ -132,6 +154,7 @@ public sealed class SqlFlowDispatcher : ISqlFlowDispatcher
                 if (!queueMayContainWork)
                 {
                     TimeSpan delay = _signalOptions.ReconciliationInterval;
+                    bool skipWait = false;
 
                     try
                     {
@@ -142,14 +165,14 @@ public sealed class SqlFlowDispatcher : ISqlFlowDispatcher
                         if (nextAvailableAt.HasValue)
                         {
                             TimeSpan timeUntilNextJob = nextAvailableAt.Value - DateTimeOffset.UtcNow;
-                            if (timeUntilNextJob < TimeSpan.Zero)
+                            if (timeUntilNextJob <= TimeSpan.Zero)
                             {
-                                timeUntilNextJob = TimeSpan.Zero;
+                                // Work is already available: do not wait at all.
+                                skipWait = true;
                             }
-
-                            // Use the smaller of the two delays (next job or reconciliation interval)
-                            if (timeUntilNextJob < delay)
+                            else if (timeUntilNextJob < delay)
                             {
+                                // Use the smaller of the two delays (next job or reconciliation interval)
                                 delay = timeUntilNextJob;
                             }
                         }
@@ -160,12 +183,15 @@ public sealed class SqlFlowDispatcher : ISqlFlowDispatcher
                     }
 
                     // Reseliently wait for either a signal or the calculated delay, whichever comes first
-                    await _signals.WaitAsync(
-                            options.TenantId,
-                            options.Queue,
-                            delay,
-                            cancellationToken)
-                        .ConfigureAwait(false);
+                    if (!skipWait && delay > TimeSpan.Zero)
+                    {
+                        await _signals.WaitAsync(
+                                options.TenantId,
+                                options.Queue,
+                                delay,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                    }
 
                     queueMayContainWork = true;
                 }

@@ -59,6 +59,22 @@ public final class DefaultSqlFlowDispatcher implements SqlFlowDispatcher {
                     options);
         } finally {
             activeQueues.remove(queueKey);
+
+            // Best-effort release of remaining claims so runs become available
+            // again immediately instead of waiting for the claim lease to expire.
+            try {
+                Thread.interrupted(); // clear interrupt flag so the JDBC call can run
+                client.releaseWorkerClaims(
+                        options.tenantId(),
+                        options.queue(),
+                        options.workerId());
+            } catch (Exception ex) {
+                logger.warn(
+                        "Failed to release worker claims for queue '{}' and tenant '{}'.",
+                        options.queue(),
+                        options.tenantId(),
+                        ex);
+            }
         }
     }
 
@@ -108,6 +124,16 @@ public final class DefaultSqlFlowDispatcher implements SqlFlowDispatcher {
                 Thread.currentThread().interrupt();
             } finally {
                 running.set(false);
+
+                // Interrupt the producer as well: it may be blocked in
+                // writer.put(...) on a full queue, which shutdownNow() does not cover.
+                producer.interrupt();
+
+                try {
+                    producer.join(5_000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
 
                 consumers.shutdownNow();
             }
@@ -223,7 +249,13 @@ public final class DefaultSqlFlowDispatcher implements SqlFlowDispatcher {
             }
 
             for (ClaimedTask task : tasks) {
-                writer.put(task);
+                // offer with timeout instead of put: a full queue must not block
+                // the producer forever when the consumers are shutting down.
+                while (!writer.offer(task, 200, TimeUnit.MILLISECONDS)) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw new InterruptedException();
+                    }
+                }
 
                 submittedTasks++;
             }

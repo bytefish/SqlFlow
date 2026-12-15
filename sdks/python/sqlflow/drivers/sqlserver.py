@@ -10,7 +10,13 @@ try:
 except ImportError:
     raise ImportError("The 'aioodbc' package is required for SQL Server support. Install with: pip install sqlflow-sdk[sqlserver]")
 
-from sqlflow.sdk import DatabaseDriver, SpawnResult, QueueSignalListener
+from sqlflow.sdk import DatabaseDriver, SpawnResult, QueueSignalListener, CancelledTaskException
+
+
+def _reraise_if_cancelled(exc: Exception) -> None:
+    # SQL Server raises error 50011 ("Task has been cancelled" / "Task cancelled").
+    if "50011" in str(exc) or "cancelled" in str(exc).lower():
+        raise CancelledTaskException("Task has been cancelled") from exc
 
 logger = logging.getLogger("sqlflow.sqlserver")
 
@@ -63,18 +69,23 @@ class SqlServerQueueSignalListener(QueueSignalListener):
                 try:
                     async with pool.acquire() as conn:
                         async with conn.cursor() as cur:
+                            # WAITFOR TIMEOUT requires a literal; keep it short so
+                            # listener shutdown does not block on a busy connection.
                             await cur.execute("""
-                                EXEC ssf.wait_for_queue_signal @p_timeout_ms = 60000
+                                WAITFOR (
+                                    RECEIVE TOP(1) CONVERT(NVARCHAR(MAX), message_body)
+                                    FROM ssf.NotificationQueue
+                                ), TIMEOUT 5000
                             """)
                             row = await cur.fetchone()
-                            if row is None:
+                            if row is None or row[0] is None:
                                 continue
 
-                            signaled = bool(row[0])
-                            tenant_id = row[1]
-                            queue_name = row[2]
+                            message = json.loads(row[0])
+                            tenant_id = message.get("tenant_id")
+                            queue_name = message.get("queue")
 
-                            if signaled and tenant_id and queue_name:
+                            if tenant_id and queue_name:
                                 key = f"{tenant_id}:{queue_name}"
                                 event = self._events.get(key)
                                 if event is not None:
@@ -85,8 +96,9 @@ class SqlServerQueueSignalListener(QueueSignalListener):
                 except Exception:
                     await asyncio.sleep(5)
         finally:
+            # Do not wait_closed(): a WAITFOR RECEIVE connection can be busy for
+            # up to the WAITFOR timeout and would block listener shutdown.
             pool.close()
-            await pool.wait_closed()
 
 class SqlServerDriver(DatabaseDriver):
     def __init__(self, dsn: str):
@@ -131,7 +143,7 @@ class SqlServerDriver(DatabaseDriver):
         async with pool.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    "SELECT task_id, run_id, attempt, created FROM ssf.spawn_task(?, ?, ?, ?, ?)",
+                    "{CALL ssf.spawn_task (?, ?, ?, ?, ?)}",
                     (p_tenant_id, p_queue_name, p_task_name, params_str, options_str)
                 )
                 row = await cur.fetchone()
@@ -151,24 +163,33 @@ class SqlServerDriver(DatabaseDriver):
         async with pool.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    "SELECT * FROM ssf.claim_task(?, ?, ?, ?, ?)",
+                    "{CALL ssf.claim_task (?, ?, ?, ?, ?)}",
                     (p_tenant_id, p_queue_name, p_worker_id, p_claim_timeout, p_qty)
                 )
                 
                 rows = await cur.fetchall()
                 if not rows:
                     return []
-                    
+
                 columns = [column[0] for column in cur.description]
-                return [dict(zip(columns, row)) for row in rows]
+                tasks = []
+                for row in rows:
+                    task = dict(zip(columns, row))
+                    # JSON columns arrive as text via ODBC; decode them.
+                    for col in ("params", "retry_strategy", "headers", "event_payload"):
+                        if isinstance(task.get(col), str) and task[col]:
+                            task[col] = json.loads(task[col])
+                    tasks.append(task)
+                return tasks
 
     async def complete_run(self, p_tenant_id: str, p_queue_name: str, p_run_id: UUID, p_state: str) -> None:
         pool = self._ensure_pool()
         async with pool.acquire() as conn:
             async with conn.cursor() as cur:
+                state_str = p_state if isinstance(p_state, str) else json.dumps(p_state)
                 await cur.execute(
                     "{CALL ssf.complete_run (?, ?, ?, ?)}",
-                    (p_tenant_id, p_queue_name, str(p_run_id), p_state)
+                    (p_tenant_id, p_queue_name, str(p_run_id), state_str)
                 )
 
     async def schedule_run(self, p_tenant_id: str, p_queue_name: str, p_run_id: UUID, p_wake_at: datetime) -> None:
@@ -194,48 +215,70 @@ class SqlServerDriver(DatabaseDriver):
         pool = self._ensure_pool()
         async with pool.acquire() as conn:
             async with conn.cursor() as cur:
-                await cur.execute(
-                    "{CALL ssf.set_task_checkpoint_state (?, ?, ?, ?, ?, ?, ?)}",
-                    (p_tenant_id, p_queue_name, str(p_task_id), p_step_name, p_state, str(p_owner_run), p_extend_claim_by)
-                )
+                state_str = p_state if isinstance(p_state, str) else json.dumps(p_state)
+                try:
+                    await cur.execute(
+                        "{CALL ssf.set_task_checkpoint_state (?, ?, ?, ?, ?, ?, ?)}",
+                        (p_tenant_id, p_queue_name, str(p_task_id), p_step_name, state_str, str(p_owner_run), p_extend_claim_by)
+                    )
+                except Exception as exc:
+                    _reraise_if_cancelled(exc)
+                    raise
 
     async def get_task_checkpoint_state(self, p_tenant_id: str, p_queue_name: str, p_task_id: UUID, p_step_name: str, p_include_pending: int) -> Optional[Dict[str, Any]]:
         pool = self._ensure_pool()
         async with pool.acquire() as conn:
             async with conn.cursor() as cur:
+                # Same query as ssf.get_task_checkpoint_state, but updated_at is projected
+                # to a string: pyodbc cannot read DATETIMEOFFSET (ODBC type -155).
                 await cur.execute(
-                    "SELECT * FROM ssf.get_task_checkpoint_state(?, ?, ?, ?, ?)",
+                    "SELECT checkpoint_name, state, status, owner_run_id, "
+                    "CONVERT(VARCHAR(35), updated_at, 121) AS updated_at "
+                    "FROM ssf.checkpoints "
+                    "WHERE tenant_id=? AND queue_name=? AND task_id=? AND checkpoint_name=? "
+                    "AND (? = 1 OR status = 'committed')",
                     (p_tenant_id, p_queue_name, str(p_task_id), p_step_name, p_include_pending)
                 )
                 row = await cur.fetchone()
                 if not row:
                     return None
-                
+
                 columns = [column[0] for column in cur.description]
-                return dict(zip(columns, row))
+                result = dict(zip(columns, row))
+                if isinstance(result.get("state"), str):
+                    result["state"] = json.loads(result["state"])
+                return result
 
     async def await_event(self, p_tenant_id: str, p_queue_name: str, p_task_id: UUID, p_run_id: UUID, p_step_name: str, p_event_name: str, p_timeout: Optional[int]) -> Dict[str, Any]:
         pool = self._ensure_pool()
         async with pool.acquire() as conn:
             async with conn.cursor() as cur:
-                await cur.execute(
-                    "SELECT * FROM ssf.await_event(?, ?, ?, ?, ?, ?, ?)",
-                    (p_tenant_id, p_queue_name, str(p_task_id), str(p_run_id), p_step_name, p_event_name, p_timeout)
-                )
+                try:
+                    await cur.execute(
+                        "{CALL ssf.await_event (?, ?, ?, ?, ?, ?, ?)}",
+                        (p_tenant_id, p_queue_name, str(p_task_id), str(p_run_id), p_step_name, p_event_name, p_timeout)
+                    )
+                except Exception as exc:
+                    _reraise_if_cancelled(exc)
+                    raise
                 row = await cur.fetchone()
                 if not row:
                     raise RuntimeError("Database error: await_event returned no state.")
-                
+
                 columns = [column[0] for column in cur.description]
-                return dict(zip(columns, row))
+                result = dict(zip(columns, row))
+                if isinstance(result.get("payload"), str) and result["payload"]:
+                    result["payload"] = json.loads(result["payload"])
+                return result
 
     async def emit_event(self, p_tenant_id: str, p_queue_name: str, p_event_name: str, p_payload: str) -> None:
         pool = self._ensure_pool()
         async with pool.acquire() as conn:
             async with conn.cursor() as cur:
+                payload_str = p_payload if isinstance(p_payload, str) else json.dumps(p_payload)
                 await cur.execute(
                     "{CALL ssf.emit_event (?, ?, ?, ?)}",
-                    (p_tenant_id, p_queue_name, p_event_name, p_payload)
+                    (p_tenant_id, p_queue_name, p_event_name, payload_str)
                 )
 
     async def cancel_task(self, p_tenant_id: str, p_queue_name: str, p_task_id: UUID) -> None:
@@ -247,16 +290,34 @@ class SqlServerDriver(DatabaseDriver):
                     (p_tenant_id, p_queue_name, str(p_task_id))
                 )
 
-    async def get_next_available_at(self, p_tenant_id: str, p_queue_name: str) -> Optional[datetime]:
+    async def release_worker_claims(self, p_tenant_id: str, p_queue_name: str, p_worker_id: str) -> None:
         pool = self._ensure_pool()
         async with pool.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    "SELECT ssf.get_next_available_at(?, ?)",
+                    "{CALL ssf.release_worker_claims (?, ?, ?)}",
+                    (p_tenant_id, p_queue_name, p_worker_id)
+                )
+
+    async def get_next_available_at(self, p_tenant_id: str, p_queue_name: str) -> Optional[datetime]:
+        pool = self._ensure_pool()
+        async with pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                # Same query as ssf.get_next_available_at, but projected to a string:
+                # pyodbc cannot read DATETIMEOFFSET (ODBC type -155). Convert to UTC and
+                # keep the string form, because the 9999-12-31 sentinel overflows DATETIME.
+                await cur.execute(
+                    "SELECT TOP 1 CONVERT(VARCHAR(35), available_at AT TIME ZONE 'UTC', 121) "
+                    "FROM ssf.runs "
+                    "WHERE tenant_id=? AND queue_name=? AND state IN ('pending', 'sleeping') "
+                    "ORDER BY available_at ASC",
                     (p_tenant_id, p_queue_name)
                 )
                 row = await cur.fetchone()
-                return row[0] if row else None
+                if not row or row[0] is None:
+                    return None
+                # Naive UTC datetime ('yyyy-MM-dd HH:mm:ss.mmm'); the worker re-attaches tzinfo=utc.
+                return datetime.strptime(row[0][:23], "%Y-%m-%d %H:%M:%S.%f")
                 
     async def create_queue_signal_listener(self) -> QueueSignalListener:
         if self._listener is not None:

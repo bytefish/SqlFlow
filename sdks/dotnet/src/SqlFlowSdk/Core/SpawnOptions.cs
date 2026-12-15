@@ -51,4 +51,12 @@ public class SpawnOptions
     /// </summary>
     [JsonPropertyName("cancellation")]
     public CancellationPolicy? Cancellation { get; set; }
+
+    /// <summary>
+    /// Optional idempotency key. Spawning with the same key for the same tenant and queue
+    /// returns the existing task instead of creating a duplicate (enforced by the
+    /// uq_ssf_tasks_idempotency unique index).
+    /// </summary>
+    [JsonPropertyName("idempotency_key")]
+    public string? IdempotencyKey { get; set; }
 }

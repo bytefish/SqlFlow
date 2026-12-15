@@ -192,6 +192,10 @@ func (d *DriverDecorator) CancelTask(ctx context.Context, tenantID string, queue
 	return d.Driver.CancelTask(ctx, tenantID, queueName, taskID)
 }
 
+func (d *DriverDecorator) ReleaseWorkerClaims(ctx context.Context, tenantID string, queueName string, workerID string) error {
+	return d.Driver.ReleaseWorkerClaims(ctx, tenantID, queueName, workerID)
+}
+
 func (d *DriverDecorator) GetNextAvailableAt(ctx context.Context, tenantID string, queueName string) (*time.Time, error) {
 	return d.Driver.GetNextAvailableAt(ctx, tenantID, queueName)
 }

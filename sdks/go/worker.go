@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -20,7 +22,10 @@ type Worker struct {
 	semaphore   chan struct{}
 	cancel      context.CancelFunc
 	rateLimiter *rate.Limiter
+	rateBurst   int
 	signals     QueueSignalListener
+	started     atomic.Bool
+	wg          sync.WaitGroup
 }
 
 type QueueSignalListener interface {
@@ -64,12 +69,32 @@ func NewWorker(
 		opts.ClaimTimeoutInSeconds = 300
 	}
 
+	if opts.Concurrency <= 0 {
+		opts.Concurrency = 1
+	}
+
+	// The worker reads its own copy of the registry; the caller must not
+	// mutate the map after handing it over (Client.CreateWorker snapshots it).
+	registryCopy := make(map[string]Handler, len(registry))
+	for name, handler := range registry {
+		registryCopy[name] = handler
+	}
+
+	burst := 0
+	if limiter != nil {
+		burst = opts.RateLimitBurstSize
+		if burst <= 0 {
+			burst = opts.MaxTasksPerSecond
+		}
+	}
+
 	return &Worker{
 		Options:     opts,
 		DB:          db,
-		Registry:    registry,
+		Registry:    registryCopy,
 		signals:     signals,
 		rateLimiter: limiter,
+		rateBurst:   burst,
 		semaphore: make(
 			chan struct{},
 			opts.Concurrency,
@@ -78,6 +103,10 @@ func NewWorker(
 }
 
 func (w *Worker) Start(ctx context.Context) error {
+	if !w.started.CompareAndSwap(false, true) {
+		return fmt.Errorf("worker %s is already running", w.Options.WorkerID)
+	}
+
 	workerCtx, cancel := context.WithCancel(ctx)
 
 	if err := w.signals.RegisterQueue(
@@ -86,6 +115,7 @@ func (w *Worker) Start(ctx context.Context) error {
 		w.Options.QueueName,
 	); err != nil {
 		cancel()
+		w.started.Store(false)
 		return fmt.Errorf(
 			"register queue signaling for %q (tenant: %s): %w",
 			w.Options.QueueName,
@@ -103,7 +133,10 @@ func (w *Worker) Start(ctx context.Context) error {
 		w.Options.QueueName,
 	)
 
-	go w.pollLoop(workerCtx)
+	go func() {
+		defer w.started.Store(false)
+		w.pollLoop(workerCtx)
+	}()
 
 	return nil
 }
@@ -111,6 +144,17 @@ func (w *Worker) Start(ctx context.Context) error {
 func (w *Worker) Stop() {
 	if w.cancel != nil {
 		w.cancel()
+	}
+
+	// Wait for in-flight task handlers to finish before releasing claims.
+	w.wg.Wait()
+
+	// Best-effort release of remaining claims so runs become available again
+	// immediately instead of waiting for the claim lease to expire.
+	releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer releaseCancel()
+	if err := w.DB.ReleaseWorkerClaims(releaseCtx, w.Options.TenantID, w.Options.QueueName, w.Options.WorkerID); err != nil {
+		log.Printf("[WARN] Failed to release worker claims for %s: %v", w.Options.WorkerID, err)
 	}
 }
 
@@ -171,6 +215,11 @@ func (w *Worker) pollLoop(ctx context.Context) {
 
 		claimQty := availableCapacity
 		if w.rateLimiter != nil {
+			// WaitN fails immediately when claimQty exceeds the burst size,
+			// which would cause a hot loop. Cap at the burst size instead.
+			if claimQty > w.rateBurst {
+				claimQty = w.rateBurst
+			}
 			err := w.rateLimiter.WaitN(ctx, claimQty)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -202,10 +251,18 @@ func (w *Worker) pollLoop(ctx context.Context) {
 		}
 
 		for _, task := range tasks {
-			w.semaphore <- struct{}{}
+			select {
+			case w.semaphore <- struct{}{}:
+			case <-ctx.Done():
+				// Shutdown requested; remaining claimed tasks are released
+				// via Stop() -> ReleaseWorkerClaims or expire with the lease.
+				return
+			}
 			taskCopy := task
 
+			w.wg.Add(1)
 			go func() {
+				defer w.wg.Done()
 				defer func() {
 					<-w.semaphore
 				}()
@@ -219,11 +276,18 @@ func (w *Worker) pollLoop(ctx context.Context) {
 
 func (w *Worker) processTask(ctx context.Context, task ClaimedTask) {
 
+	// Terminal state transitions must survive worker shutdown: use a
+	// detached context with a bounded timeout for Complete/FailRun.
+	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer persistCancel()
+
 	handler, exists := w.Registry[task.TaskName]
 	if !exists {
 		log.Printf("Task %s is not registered", task.TaskName)
 
-		w.DB.FailRun(ctx, w.Options.TenantID, w.Options.QueueName, task.RunID, `{"error":"unregistered"}`, time.Now().Add(5*time.Minute))
+		if err := w.DB.FailRun(persistCtx, w.Options.TenantID, w.Options.QueueName, task.RunID, `{"error":"unregistered"}`, time.Now().Add(5*time.Minute)); err != nil {
+			log.Printf("[ERROR] Failed to persist failure for unregistered task %s: %v", task.TaskID, err)
+		}
 		return
 	}
 
@@ -247,9 +311,13 @@ func (w *Worker) processTask(ctx context.Context, task ClaimedTask) {
 		log.Printf("Task %s failed: %v", task.TaskID, err)
 		retryAt := time.Now().Add(time.Duration(taskCtx.Attempt*taskCtx.Attempt) * time.Minute)
 		errorDetails, _ := json.Marshal(map[string]string{"error": err.Error()})
-		w.DB.FailRun(ctx, w.Options.TenantID, w.Options.QueueName, task.RunID, string(errorDetails), retryAt)
+		if err := w.DB.FailRun(persistCtx, w.Options.TenantID, w.Options.QueueName, task.RunID, string(errorDetails), retryAt); err != nil {
+			log.Printf("[ERROR] Failed to persist failure for task %s: %v", task.TaskID, err)
+		}
 		return
 	}
 
-	w.DB.CompleteRun(ctx, w.Options.TenantID, w.Options.QueueName, task.RunID, "succeeded")
+	if err := w.DB.CompleteRun(persistCtx, w.Options.TenantID, w.Options.QueueName, task.RunID, "succeeded"); err != nil {
+		log.Printf("[ERROR] Failed to persist completion for task %s: %v", task.TaskID, err)
+	}
 }

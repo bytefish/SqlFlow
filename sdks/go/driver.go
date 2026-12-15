@@ -17,6 +17,7 @@ type Driver interface {
 	AwaitEvent(ctx context.Context, tenantID string, queueName string, taskID string, runID string, stepName string, eventName string, timeout *int) (*AwaitEventResult, error)
 	EmitEvent(ctx context.Context, tenantID string, queueName string, eventName string, payload string) error
 	CancelTask(ctx context.Context, tenantID string, queueName string, taskID string) error
+	ReleaseWorkerClaims(ctx context.Context, tenantID string, queueName string, workerID string) error
 	GetNextAvailableAt(ctx context.Context, tenantID string, queueName string) (*time.Time, error)
 	CreateQueueSignalListener(ctx context.Context) (QueueSignalListener, error)
 }
